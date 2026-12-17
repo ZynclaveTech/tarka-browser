@@ -5,8 +5,13 @@ run offline."""
 import hashlib
 import io
 import json
+import os
 import pathlib
+import re
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 import zipfile
 
@@ -196,29 +201,46 @@ class TestWorkflow(unittest.TestCase):
         self.assertIn('bundle.py verify', self.y)
         self.assertIn('lists_pubkey.txt', self.y)
 
-    def test_workflow_uses_an_oidc_role_never_static_keys(self):
+    def test_workflow_publishes_with_its_own_identity_never_static_keys(self):
         self.assertIn('id-token: write', self.y)
-        self.assertIn('role-to-assume: arn:aws:iam::967555169405:role/tark-lists-publisher', self.y)
-        self.assertNotIn('AWS_SECRET_ACCESS_KEY', self.y)
-        self.assertNotIn('aws-secret-access-key', self.y)
+        self.assertIn('&audience=https://gettarka.com/lists', self.y)
+        self.assertIn('::add-mask::$token', self.y)
+        self.assertEqual(set(re.findall(r'secrets\.(\w+)', self.y)), {'TARK_LISTS_SIGNING_KEY'})
 
     def test_workflow_builds_and_publishes_both_platforms(self):
         self.assertIn('bundle.py build --out out/android --platform android', self.y)
         self.assertIn('bundle.py build --out out/desktop --platform desktop', self.y)
-        for platform in ('android', 'desktop'):
-            zip_up = self.y.index(f'lists/{platform}/v1/$(basename "$z")')
-            index_up = self.y.index(f'lists/{platform}/v1/latest.json --content-type')
-            self.assertLess(zip_up, index_up)
-        invalidation = next(l for l in self.y.splitlines() if 'create-invalidation' in l)
-        self.assertIn('/lists/android/v1/latest.json', invalidation)
-        self.assertIn('/lists/desktop/v1/latest.json', invalidation)
+        self.assertIn('for platform in android desktop; do\n            put ', self.y)
 
-    def test_workflow_uploads_zip_before_index_and_invalidates_only_the_index(self):
-        zip_up = self.y.index('lists/android/v1/$(basename "$z")')
-        index_up = self.y.index('lists/android/v1/latest.json --content-type')
+    def test_workflow_uploads_each_zip_before_its_index(self):
+        zip_up = self.y.index('put out/$platform/lists-*.zip $platform')
+        index_up = self.y.index('put out/$platform/latest.json $platform')
         self.assertLess(zip_up, index_up)
-        self.assertIn('--paths /lists/android/v1/latest.json', self.y)
-        self.assertNotIn("--paths '/*'", self.y)
+
+    def test_a_refused_upload_stops_the_run(self):
+        """The publish step itself, with a stand-in curl that refuses zips."""
+        step = self.y[self.y.index('      - name: Publish\n'):].split('        run: |\n', 1)[1]
+        script = textwrap.dedent(step)
+        with tempfile.TemporaryDirectory() as tmp:
+            for platform in ('android', 'desktop'):
+                os.makedirs(f'{tmp}/out/{platform}')
+                for name in ('lists-00000001.zip', 'latest.json'):
+                    open(f'{tmp}/out/{platform}/{name}', 'w').close()
+            for refuse, want in ((False, 4), (True, 1)):
+                os.makedirs(f'{tmp}/bin', exist_ok=True)
+                with open(f'{tmp}/bin/curl', 'w') as f:
+                    f.write('#!/bin/bash\nurl=${@: -1}\n'
+                            '[[ $url == *audience=* ]] && { echo \'{"value":"t"}\'; exit 0; }\n'
+                            f'echo "$url" >> {tmp}/log\n'
+                            + ('[[ $url == *.zip ]] && exit 22\n' if refuse else '') + 'exit 0\n')
+                os.chmod(f'{tmp}/bin/curl', 0o755)
+                open(f'{tmp}/log', 'w').close()
+                # GitHub runs steps with bash -e.
+                run = subprocess.run(['bash', '-e', '-c', script], cwd=tmp, capture_output=True, text=True,
+                                     env=dict(os.environ, PATH=f'{tmp}/bin:' + os.environ['PATH'],
+                                              ACTIONS_ID_TOKEN_REQUEST_TOKEN='x', ACTIONS_ID_TOKEN_REQUEST_URL='u'))
+                self.assertEqual(run.returncode != 0, refuse, run.stderr)
+                self.assertEqual(len(open(f'{tmp}/log').read().split()), want)
 
 
 class TestPublicKey(unittest.TestCase):
@@ -234,7 +256,6 @@ class TestWorkflowHardening(unittest.TestCase):
         self.y = WORKFLOW.read_text()
 
     def test_every_action_is_pinned_to_a_commit(self):
-        import re
         uses = re.findall(r'uses:\s*(\S+)', self.y)
         self.assertTrue(uses)
         for u in uses:
@@ -293,9 +314,12 @@ class TestBundleNames(unittest.TestCase):
         self.assertIn('bundle_file_name(now)', inspect.getsource(bundle.build))
 
     def test_the_zip_is_never_written_over(self):
+        # gettarka.com's receiver stores a zip only under a new name and answers
+        # 412 otherwise (gettarka-site, ops/lists-publisher); --fail-with-body
+        # turns that into a failed run, before the index moves.
         y = WORKFLOW.read_text()
-        self.assertIn("--if-none-match '*'", y)
-        self.assertLess(y.index("--if-none-match '*'"), y.index('lists/android/v1/latest.json --content-type'))
+        self.assertIn('--fail-with-body -X PUT', y)
+        self.assertIn('https://gettarka-lists-publisher.gentle-breeze-46b1.workers.dev/lists/', y)
 
 
 class TestUboPin(unittest.TestCase):

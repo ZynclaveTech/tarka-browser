@@ -32,7 +32,7 @@ class TestPublishCaptionModels(unittest.TestCase):
         uploads = [l for l in run.stdout.splitlines() if l.startswith('aws s3 cp ')]
         self.assertEqual(len(uploads), len(files))
         for path, (_, sha) in files.items():
-            line = next(l for l in uploads if f's3://tark-site-967555169405/models/captions/v1/{path} ' in l)
+            line = next(l for l in uploads if f's3://gettarka-site/models/captions/v1/{path} ' in l)
             self.assertIn('--cache-control public, max-age=31536000, immutable', line)
             self.assertIn(f'--metadata sha256={sha}', line)
             self.assertIn(f'verify https://gettarka.com/models/captions/v1/{path} {sha}', run.stdout)

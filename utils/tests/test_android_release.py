@@ -6,7 +6,9 @@ import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
+import unittest.mock
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'android' / 'release'))
@@ -247,7 +249,7 @@ class TestPublish(TestSigning):
         index = publish.index_for(apk, r['version_name'], r['version_code'])
         commands = publish.publish(apk, index, cert_file=cert_file, dry_run=True)
         joined = [' '.join(map(str, c)) for c in commands]
-        self.assertEqual(len(joined), 3, joined)
+        self.assertEqual(len(joined), 2, joined)
         self.assertIn('s3api put-object', joined[0])
         self.assertIn('--key android/v1/tark-155.0.8059.39-r1.apk', joined[0])
         self.assertIn("--if-none-match *", joined[0])
@@ -255,8 +257,36 @@ class TestPublish(TestSigning):
         self.assertIn('application/vnd.android.package-archive', joined[0])
         self.assertIn('android/v1/latest.json', joined[1])
         self.assertIn('max-age=300', joined[1])
-        self.assertIn('cloudfront create-invalidation', joined[2])
-        self.assertIn('--paths /android/v1/latest.json', joined[2])
+
+    def test_only_a_404_means_no_release_yet(self):
+        import publish
+        seen = []
+
+        def answer(code):
+            def urlopen(request, timeout):
+                seen.append(request.get_header('User-agent'))
+                raise publish.urllib.error.HTTPError(request.full_url, code, '', {}, None)
+            return urlopen
+        with unittest.mock.patch.object(publish.urllib.request, 'urlopen', answer(404)):
+            self.assertEqual(publish.live_code(), 0)
+        with unittest.mock.patch.object(publish.urllib.request, 'urlopen', answer(403)):
+            with self.assertRaises(publish.urllib.error.HTTPError):
+                publish.live_code()
+        self.assertTrue(all(ua.startswith('Tark-publish/') for ua in seen))
+
+    def test_publishing_reaches_cloudflare_and_never_aws(self):
+        import publish
+        with tempfile.TemporaryDirectory() as tmp:
+            key = pathlib.Path(tmp) / 'gettarka.env'
+            key.write_text('R2_ACCESS_KEY_ID=id\nR2_SECRET_ACCESS_KEY=secret\nR2_ENDPOINT=https://r2.example\n')
+            env = publish.r2_environ(key, {'PATH': '/bin', 'AWS_PROFILE': 'p', 'AWS_SESSION_TOKEN': 't',
+                                           'AWS_ACCESS_KEY_ID': 'aws'})
+            self.assertEqual(env['AWS_ENDPOINT_URL'], 'https://r2.example')
+            self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('id', 'secret'))
+            self.assertNotIn('AWS_PROFILE', env)
+            self.assertNotIn('AWS_SESSION_TOKEN', env)
+            with self.assertRaises(FileNotFoundError):
+                publish.r2_environ(pathlib.Path(tmp) / 'none', {})
 
     def test_dry_run_leaves_the_index_to_read(self):
         import publish
@@ -281,19 +311,18 @@ class TestPublish(TestSigning):
             return subprocess.CompletedProcess(command, 0, '', '')
         return run, calls
 
-    def test_a_new_release_uploads_all_three(self):
+    def test_a_new_release_uploads_both(self):
         import publish
         apk, r, cert_file = self.signed()
         index = publish.index_for(apk, r['version_name'], r['version_code'])
         run, calls = self.fake_aws(None)
         publish.publish(apk, index, cert_file=cert_file, live_code=r['version_code'] - 1, dry_run=False, run=run)
         done = [c[1:3] for c in calls if 'head-object' not in c]
-        self.assertEqual(done, [['s3api', 'put-object'], ['s3', 'cp'], ['cloudfront', 'create-invalidation']])
+        self.assertEqual(done, [['s3api', 'put-object'], ['s3', 'cp']])
 
     def test_a_rerun_resumes_after_the_apk_is_up(self):
-        # Step 1 succeeded and step 2 or 3 failed: the same APK is already in
-        # S3, so a rerun skips it and finishes the index and invalidation,
-        # whether or not the index already shows the new code.
+        # Step 1 succeeded and step 2 failed: the same APK is already in the
+        # bucket, so a rerun skips it and finishes the index, whether or not the index already shows the new code.
         import hashlib
         import publish
         apk, r, cert_file = self.signed()
@@ -303,7 +332,7 @@ class TestPublish(TestSigning):
             run, calls = self.fake_aws(md5)
             publish.publish(apk, index, cert_file=cert_file, live_code=live, dry_run=False, run=run)
             done = [c[1:3] for c in calls if 'head-object' not in c]
-            self.assertEqual(done, [['s3', 'cp'], ['cloudfront', 'create-invalidation']])
+            self.assertEqual(done, [['s3', 'cp']])
 
     def test_refuses_a_different_apk_under_the_same_name(self):
         import publish
