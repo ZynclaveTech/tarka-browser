@@ -124,8 +124,13 @@ def patch():
         print('applied', name)
 
 
+def _request(url):
+    # gettarka.com's host, Cloudflare, refuses Python's own User-Agent.
+    return urllib.request.Request(url, headers={'User-Agent': 'Tark-build/1 (+https://gettarka.com)'})
+
+
 def _download(url):
-    with urllib.request.urlopen(url) as response:
+    with urllib.request.urlopen(_request(url)) as response:
         data = response.read(LISTS_MAX_BYTES + 1)
     if len(data) > LISTS_MAX_BYTES:
         sys.exit(f'{url} is larger than {LISTS_MAX_BYTES} bytes')
@@ -216,7 +221,7 @@ def _fetch_pinned(url, sha256, dest):
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix('.part')
-    with urllib.request.urlopen(url) as response, open(tmp, 'wb') as out:
+    with urllib.request.urlopen(_request(url)) as response, open(tmp, 'wb') as out:
         shutil.copyfileobj(response, out)
     digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
     if digest != sha256:
